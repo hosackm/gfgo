@@ -63,10 +63,10 @@ func (gf *GrainFather) Stream() <-chan Notification {
 	go func() {
 		defer close(ch)
 
-		var readIndex int
+		var offset int
 
 		for {
-			n, err := gf.Conn.Read(buf[readIndex:])
+			n, err := gf.Conn.Read(buf[offset:])
 			if err != nil {
 				fmt.Println("error reading from TCP connection")
 				return
@@ -76,8 +76,8 @@ func (gf *GrainFather) Stream() <-chan Notification {
 				return
 			}
 
-			readIndex += n
-			for readIndex >= ReadSize {
+			offset += n
+			for offset >= ReadSize {
 				var n Notification
 
 				switch buf[0] {
@@ -91,13 +91,17 @@ func (gf *GrainFather) Stream() <-chan Notification {
 					n = &MashNotification{}
 				case 'C':
 					n = &BoilNotification{}
+				default:
+					buf = buf[1:]
+					offset--
+					continue
 				}
 
 				n.Scan(string(buf[:ReadSize]))
 				ch <- n
 
 				copy(buf, buf[ReadSize:])
-				readIndex -= ReadSize
+				offset -= ReadSize
 			}
 		}
 	}()

@@ -14,7 +14,8 @@ const ReadFrameSize = 17
 const CaptureLength = 1024 * 10
 
 func main() {
-	conn, err := net.Dial("tcp", "127.0.0.1:9000")
+	// conn, err := net.Dial("tcp", "127.0.0.1:9000")
+	conn, err := net.Dial("unix", "/tmp/grainfather.sock")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -28,7 +29,7 @@ func main() {
 	for {
 		select {
 		case <-after:
-			fmt.Println("stopping after 5 seconds")
+			fmt.Println("stopping after 500 seconds")
 			gf.Stop()
 			return
 		case <-t.C:

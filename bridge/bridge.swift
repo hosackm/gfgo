@@ -37,24 +37,18 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             onLog?("Bluetooth not powered on")
             return
         }
+
         peripherals.removeAll()
-        central.scanForPeripherals(
-            withServices: [GF_SERVICE_UUID],
-            options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
-        )
-        onLog?("Scanning…")
+        central.scanForPeripherals(withServices: [GF_SERVICE_UUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
     }
 
     func stopScan() {
         guard central.isScanning else { return }
         central.stopScan()
-        onLog?("Scan stopped")
     }
 
     func listDevices() -> [[String: String]] {
-        peripherals.map { (uuid, p) in
-            ["id": uuid.uuidString, "name": p.name ?? "Unknown"]
-        }
+        peripherals.map { (uuid, p) in ["id": uuid.uuidString, "name": p.name ?? "Unknown"] }
     }
 
     func connect(to id: String) {
@@ -77,10 +71,12 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
 
-    func centralManager(_ central: CBCentralManager,
-                        didDiscover peripheral: CBPeripheral,
-                        advertisementData: [String : Any],
-                        rssi RSSI: NSNumber) {
+    func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String : Any],
+        rssi RSSI: NSNumber
+    ) {
         peripherals[peripheral.identifier] = peripheral
         onLog?("Found: \(peripheral.name ?? "Unknown") \(peripheral.identifier.uuidString)")
 
@@ -92,8 +88,10 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
 
-    func centralManager(_ central: CBCentralManager,
-                        didConnect peripheral: CBPeripheral) {
+    func centralManager(
+        _ central: CBCentralManager,
+        didConnect peripheral: CBPeripheral
+    ) {
         peripheral.delegate = self
         peripheral.discoverServices([GF_SERVICE_UUID])
         onLog?("Connected; discovering services…")
@@ -101,8 +99,10 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     // MARK: CBPeripheralDelegate
 
-    func peripheral(_ peripheral: CBPeripheral,
-                    didDiscoverServices error: Error?) {
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didDiscoverServices error: Error?
+    ) {
         guard error == nil else {
             onLog?("Discover services error: \(error!)")
             return
@@ -113,9 +113,11 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
 
-    func peripheral(_ peripheral: CBPeripheral,
-                    didDiscoverCharacteristicsFor service: CBService,
-                    error: Error?) {
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didDiscoverCharacteristicsFor service: CBService,
+        error: Error?
+    ) {
         guard error == nil else {
             onLog?("Discover chars error: \(error!)")
             return
@@ -133,9 +135,11 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
 
-    func peripheral(_ peripheral: CBPeripheral,
-                    didUpdateValueFor characteristic: CBCharacteristic,
-                    error: Error?) {
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didUpdateValueFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
         guard error == nil else {
             onLog?("Notify error: \(error!)")
             return
@@ -168,7 +172,6 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 // MARK: - TCP “Serial” Bridge Server
 
 class SerialBridgeServer {
-
     private let listener: NWListener
     private var connection: NWConnection?
 
@@ -254,24 +257,124 @@ class SerialBridgeServer {
     }
 }
 
+class BridgeUnix {
+
+    private var serverFD: Int32 = -1
+    private var clientFD: Int32 = -1
+    private let socketPath: String
+    private var inbound = Data()
+
+    init(path: String) throws {
+        self.socketPath = path
+
+        unlink(path)
+
+        serverFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard serverFD >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+
+        try path.withCString { cstr in
+            let length = strlen(cstr)
+            let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+
+            guard length < maxLen else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENAMETOOLONG))
+            }
+
+            memcpy(&addr.sun_path, cstr, length + 1)
+        }
+
+        let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(serverFD, $0, addrLen)
+            }
+        }
+
+        guard bindResult == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        guard listen(serverFD, 5) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        chmod(path, 0o600)
+
+        DispatchQueue.global().async {
+            self.acceptLoop()
+        }
+    }
+
+    private func acceptLoop() {
+        while true {
+            let fd = accept(serverFD, nil, nil)
+            if fd >= 0 {
+                close(clientFD)
+                clientFD = fd
+                print("Unix client connected")
+                receiveLoop()
+            }
+        }
+    }
+
+    private func receiveLoop() {
+        var buffer = [UInt8](repeating: 0, count: 4096)
+
+        while true {
+            let count = read(clientFD, &buffer, buffer.count)
+            if count > 0 {
+                inbound.append(buffer, count: count)
+                drainFramesToBLE()
+            } else {
+                close(clientFD)
+                clientFD = -1
+                inbound.removeAll(keepingCapacity: true)
+                print("Unix client disconnected")
+                return
+            }
+        }
+    }
+
+    func sendRaw(_ data: Data) {
+        guard clientFD >= 0 else { return }
+        data.withUnsafeBytes {
+            _ = write(clientFD, $0.baseAddress!, data.count)
+        }
+    }
+
+    private func drainFramesToBLE() {
+        while inbound.count >= GF_FRAME_LEN {
+            let frame = inbound.prefix(GF_FRAME_LEN)
+            inbound.removeFirst(GF_FRAME_LEN)
+            BLEManager.shared.writeFrame19(frame)
+        }
+    }
+
+    deinit {
+        if serverFD >= 0 { close(serverFD) }
+        unlink(socketPath)
+    }
+}
+
 @main
 struct App {
     static func main() {
         do {
-            let server = try SerialBridgeServer(port: 9000)
+            // let server = try SerialBridgeServer(port: 9000)
 
-            BLEManager.shared.onNotifyData = { data in
-                // Raw notify bytes go straight out over TCP
-                server.sendRaw(data)
-            }
+            let path = "/tmp/grainfather.sock"
+            let server = try BridgeUnix(path: path)
 
-            BLEManager.shared.onLog = { msg in
-                // Logs go to stdout (not over the raw stream)
-                print("[BLE]", msg)
-            }
-
-            print("Serial bridge listening on 127.0.0.1:9000")
-            print("NOTE: This build streams RAW bytes. No JSON, no newlines.")
+            // Register callbacks for ncoming bluetooth data and logging
+            BLEManager.shared.onNotifyData = { data in server.sendRaw(data) }
+            BLEManager.shared.onLog = { msg in print("[BLE]", msg) }
+            BLEManager.shared.onLog?("Serial bridge listening on \(path)")
             RunLoop.main.run()
         } catch {
             fputs("Fatal: \(error)\n", stderr)
